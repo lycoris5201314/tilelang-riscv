@@ -10730,6 +10730,67 @@ private:
         body_uses_iter_var, body_for_break);
   }
 
+  // A barrier-isolated, constant shared fill writes the same bytes for every
+  // lane. Look through unit launch axes and unconditional block wrappers only.
+  // In particular, never fold a phase containing a second store or an atomic.
+  const tir::CallNode *
+  MatchUniformSharedFill(const tir::Stmt &phase) const {
+    tir::Stmt stmt = phase;
+    while (true) {
+      if (const auto *seq = stmt.as<tir::SeqStmtNode>()) {
+        if (seq->seq.size() != 1) {
+          return nullptr;
+        }
+        stmt = seq->seq[0];
+      } else if (const auto *attr = stmt.as<tir::AttrStmtNode>()) {
+        if (attr->attr_key != tir::attr::thread_extent ||
+            !tir::is_one(attr->value)) {
+          return nullptr;
+        }
+        stmt = attr->body;
+      } else if (const auto *realize = stmt.as<tir::BlockRealizeNode>()) {
+        const auto &block = realize->block;
+        if (!realize->iter_values.empty() || !tir::is_one(realize->predicate) ||
+            block->init.defined() || !block->match_buffers.empty()) {
+          return nullptr;
+        }
+        for (const auto &buffer : block->alloc_buffers) {
+          if (!tl::IsSharedBuffer(buffer)) {
+            return nullptr;
+          }
+        }
+        stmt = block->body;
+      } else {
+        break;
+      }
+    }
+
+    const auto *eval = stmt.as<tir::EvaluateNode>();
+    const auto *call = eval ? eval->value.as<tir::CallNode>() : nullptr;
+    const auto *op = call ? call->op.as<OpNode>() : nullptr;
+    if (!op || op->name != "tl.tileop.fill" || call->args.size() != 2 ||
+        (!call->args[1].as<IntImmNode>() && !call->args[1].as<FloatImmNode>())) {
+      return nullptr;
+    }
+    auto region = tl::NormalizeToBufferRegion(call->args[0]);
+    const auto &buffer = region->buffer;
+    if (!tl::IsSharedBuffer(buffer) || !buffer->strides.empty() ||
+        !tir::is_zero(buffer->elem_offset) ||
+        region->region.size() != buffer->shape.size()) {
+      return nullptr;
+    }
+    for (size_t i = 0; i < buffer->shape.size(); ++i) {
+      auto dim = GetOptionalStaticInt(buffer->shape[i]);
+      auto start = GetOptionalStaticInt(region->region[i]->min);
+      auto size = GetOptionalStaticInt(region->region[i]->extent);
+      if (!dim || !start || !size || *start < 0 || *size <= 0 ||
+          *start > *dim || *size > *dim - *start) {
+        return nullptr;
+      }
+    }
+    return call;
+  }
+
   template <typename PhaseEmitter>
   void EmitPerThreadLaunchPhase(
       const tir::Stmt &phase, const tir::IterVarNode *iter_var,
@@ -10749,10 +10810,14 @@ private:
                     [&](const ThreadLocalBlockAllocBinding &binding) {
                       return StmtUsesBuffer(phase, binding.buffer);
                     });
+    // Keep a reset in its current phase (and serial iteration), even when
+    // every lane would fill the same shared region with the same value.
     if (!uses_cross_phase_local &&
-        ShouldCollapseThreadInvariantLaunchBody(phase, iter_var->var) &&
-        StmtContainsParallelLoopDeep(phase) &&
-        !StmtContainsLoopBreakDeep(phase)) {
+        ((GetOptionalStaticInt(extent).value_or(0) > 0 &&
+          MatchUniformSharedFill(phase)) ||
+         (ShouldCollapseThreadInvariantLaunchBody(phase, iter_var->var) &&
+          StmtContainsParallelLoopDeep(phase) &&
+          !StmtContainsLoopBreakDeep(phase)))) {
       mlir::Value zero_thread =
           ConstantIntLike(0, LowerScalarType(iter_var->var.dtype()));
       EmitWithBoundThreadLaunchValue(

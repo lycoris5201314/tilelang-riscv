@@ -292,3 +292,27 @@ def test_shared_let_keeps_value_after_shared_update(threads):
         torch.testing.assert_close(compiled(), expected, rtol=0, atol=0)
     finally:
         compiled.close()
+
+
+def test_shared_reset_stays_in_each_block_and_serial_iteration():
+    @T.prim_func
+    def kernel(A: T.Tensor((16,), "int32"), B: T.Tensor((3, 16), "int32")):
+        with T.Kernel(2, threads=8) as bx:
+            tid = T.get_thread_binding()
+            buf = T.alloc_shared((8,), "int32")
+            for r in T.serial(3):
+                buf[tid] = A[bx * 8 + tid] + r
+                T.sync_threads()
+                T.fill(buf[2:6], 7)
+                T.sync_threads()
+                B[r, bx * 8 + tid] = buf[tid]
+                T.sync_threads()
+
+    compiled = tilelang.compile(kernel, out_idx=[1], target="riscv")
+    try:
+        data = torch.arange(16, dtype=torch.int32)
+        expected = torch.stack([data + r for r in range(3)])
+        expected.view(3, 2, 8)[:, :, 2:6] = 7
+        torch.testing.assert_close(compiled(data), expected)
+    finally:
+        compiled.close()
