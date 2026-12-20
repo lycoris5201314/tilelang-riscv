@@ -10408,6 +10408,33 @@ private:
     return false;
   }
 
+  // An ABI promise for the aligned pointer of an individual memref argument.
+  // Buffer::data_alignment alone can be TVM's default, even for external data.
+  std::optional<uint64_t> InferScalarLoadAlignment(const tir::Buffer &buffer,
+                                                   int64_t guaranteed) {
+    if (guaranteed <= 0 || (guaranteed & (guaranteed - 1)) != 0 ||
+        buffer->data_alignment <= 0) {
+      return std::nullopt;
+    }
+    const DataType dtype = buffer->dtype;
+    if (dtype.lanes() != 1 ||
+        !(IsIntegerLikeType(dtype) || IsFloatLikeType(dtype)) ||
+        (dtype.bits() != 16 && dtype.bits() != 32 && dtype.bits() != 64)) {
+      return std::nullopt;
+    }
+
+    // Stay within natural alignment. Offset and strides are in whole
+    // elements, so every term in (offset + sum(index * stride)) * bytes
+    // is divisible by bytes, even for dynamic indices. This avoids both
+    // multiplying large strides and having to evaluate symbolic indices.
+    const int64_t bytes = dtype.bytes();
+    if (guaranteed % bytes != 0 || buffer->data_alignment % bytes != 0 ||
+        !HasCompactRowMajorLayout(buffer) || HasDynamicElemOffset(buffer)) {
+      return std::nullopt;
+    }
+    return static_cast<uint64_t>(bytes);
+  }
+
   void LowerFunction(const std::string &name, const tir::PrimFunc &func) {
     scalar_values_.clear();
     bound_prim_exprs_.clear();
@@ -10415,6 +10442,9 @@ private:
     break_loop_stack_.clear();
     serialized_warp_replay_buffer_exprs_.clear();
     serialized_warp_replay_buffer_element_exprs_.clear();
+    aligned_load_args_.clear();
+    auto alignments = func->attrs.GetAttr<Map<tir::Var, int64_t>>(
+        "tl.riscv_param_alignments");
     function_param_buffers_.clear();
     function_param_buffer_data_.clear();
     buffer_owner_.clear();
@@ -10464,6 +10494,12 @@ private:
           buffer_owner_[param.get()] = buffer;
           buffer_owner_[buffer.get()] = buffer;
           buffer_owner_[buffer->data.get()] = buffer;
+          if (alignments && alignments.value().count(param)) {
+            if (auto bytes = InferScalarLoadAlignment(
+                    buffer, alignments.value().at(param))) {
+              aligned_load_args_[buffer.get()] = {arg, *bytes};
+            }
+          }
           BindDynamicShapeVars(buffer, arg);
         } else {
           scalar_values_[param.get()] = arg;
@@ -12630,8 +12666,12 @@ private:
                                          indices, op->dtype);
       }
       mlir::Value memref = LookupBufferValue(op->buffer);
-      mlir::Value load =
-          builder_.create<mlir::memref::LoadOp>(loc_, memref, indices);
+      auto load = builder_.create<mlir::memref::LoadOp>(loc_, memref, indices);
+      // A buffer can be rebound to a view. Only trust the original SSA value.
+      auto it = aligned_load_args_.find(op->buffer.get());
+      if (it != aligned_load_args_.end() && it->second.first == memref) {
+        load.setAlignment(it->second.second);
+      }
       return CastValue(load, op->buffer->dtype, op->dtype);
     };
 
@@ -13096,6 +13136,8 @@ private:
   PrimExprMap serialized_warp_replay_buffer_exprs_;
   SerializedWarpReplayBufferElementExprMap
       serialized_warp_replay_buffer_element_exprs_;
+  std::unordered_map<const Object *, std::pair<mlir::Value, uint64_t>>
+      aligned_load_args_;
   std::unordered_set<const Object *> function_param_buffers_;
   std::unordered_set<const Object *> function_param_buffer_data_;
   PackedScalarViewMap packed_scalar_view_bindings_;
