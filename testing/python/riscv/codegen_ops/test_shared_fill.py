@@ -88,3 +88,51 @@ def test_guarded_fill_keeps_predicate():
     mlir = lower_tilelang_prim_to_mlir(kernel, "guarded_fill")
     assert "scf.if" in mlir
     assert _shared_store_extents(mlir) == [[8, 8]], mlir
+
+
+@pytest.mark.parametrize(
+    "dtype, value, partial, expected",
+    [
+        ("int32", 0, False, []),
+        ("int32", 0, True, [[4]]),
+        ("int32", 3, False, [[8]]),
+        ("float32", 0, False, [[8]]),
+    ],
+)
+def test_only_fresh_full_integer_clear_is_redundant(dtype, value, partial, expected):
+    @T.prim_func
+    def kernel(out: T.Tensor((8,), dtype)):
+        with T.Kernel(1, threads=8):
+            tid = T.get_thread_binding()
+            buf = T.alloc_shared((8,), dtype)
+            if partial:
+                T.fill(buf[2:6], value)
+            else:
+                T.fill(buf, value)
+            T.sync_threads()
+            out[tid] = buf[tid]
+
+    mlir = lower_tilelang_prim_to_mlir(kernel, "initial_shared_fill")
+    assert mlir.count("linalg.fill") == 1
+    assert _shared_store_extents(mlir) == expected, mlir
+
+
+def test_fresh_clear_does_not_remove_later_reset():
+    @T.prim_func
+    def kernel(out: T.Tensor((2, 8), "int32")):
+        with T.Kernel(1, threads=8):
+            tid = T.get_thread_binding()
+            buf = T.alloc_shared((8,), "int32")
+            T.clear(buf)
+            T.sync_threads()
+            buf[tid] = buf[tid] + tid + 1
+            T.sync_threads()
+            out[0, tid] = buf[tid]
+            T.sync_threads()
+            T.clear(buf)
+            T.sync_threads()
+            out[1, tid] = buf[tid]
+
+    mlir = lower_tilelang_prim_to_mlir(kernel, "later_reset")
+    assert mlir.count("linalg.fill") == 1
+    assert _shared_store_extents(mlir) == [[8], [8]], mlir

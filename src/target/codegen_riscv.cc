@@ -10730,6 +10730,36 @@ private:
         body_uses_iter_var, body_for_break);
   }
 
+  // BindSharedBlockAllocBuffersForThreadLaunch creates and zeroes these
+  // allocations immediately before the first phase. Match the exact allocation,
+  // not another view with the same data variable. A later reset must still run.
+  bool IsRedundantInitialSharedClear(
+      const tir::Stmt &phase, llvm::ArrayRef<tir::Buffer> fresh_buffers) const {
+    const auto *fill = MatchUniformSharedFill(phase);
+    if (!fill || !fill->args[1].as<IntImmNode>() ||
+        !tir::is_zero(fill->args[1])) {
+      return false;
+    }
+    auto region = tl::NormalizeToBufferRegion(fill->args[0]);
+    const auto &buffer = region->buffer;
+    if (!IsIntegerLikeType(buffer->dtype) || buffer->dtype.lanes() != 1 ||
+        !std::any_of(fresh_buffers.begin(), fresh_buffers.end(),
+                     [&](const tir::Buffer &fresh) {
+                       return fresh.get() == buffer.get();
+                     })) {
+      return false;
+    }
+    for (size_t i = 0; i < buffer->shape.size(); ++i) {
+      const auto &range = region->region[i];
+      if (!tir::is_zero(range->min) ||
+          GetOptionalStaticInt(range->extent) !=
+              GetOptionalStaticInt(buffer->shape[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   // A barrier-isolated, constant shared fill writes the same bytes for every
   // lane. Look through unit launch axes and unconditional block wrappers only.
   // In particular, never fold a phase containing a second store or an atomic.
@@ -11775,7 +11805,13 @@ private:
     std::vector<ThreadLocalBlockAllocBinding> thread_local_bindings =
         CreateThreadLocalBlockAllocBackings(thread_local_storage_buffers,
                                             iter_var, extent);
-    for (const tir::Stmt &phase : phases) {
+    size_t first = 0;
+    if (!phases.empty() && !shared_buffers.empty() &&
+        IsRedundantInitialSharedClear(phases.front(), shared_buffers)) {
+      first = 1;
+    }
+    for (size_t i = first; i < phases.size(); ++i) {
+      const tir::Stmt &phase = phases[i];
       if (IsThreadLaunchPhaseGlobalTileCumsumStmt(phase)) {
         VisitStmt(phase);
         continue;
