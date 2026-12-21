@@ -10442,6 +10442,10 @@ private:
     break_loop_stack_.clear();
     serialized_warp_replay_buffer_exprs_.clear();
     serialized_warp_replay_buffer_element_exprs_.clear();
+    // Row order can trade data locality for a less favorable instruction layout.
+    // Keep this decision local to a function and require explicit opt-in.
+    block_contiguous_count_ =
+        func->HasNonzeroAttr("tl.riscv_block_contiguous_count");
     aligned_load_args_.clear();
     auto alignments = func->attrs.GetAttr<Map<tir::Var, int64_t>>(
         "tl.riscv_param_alignments");
@@ -10796,33 +10800,37 @@ private:
     return true;
   }
 
-  // A barrier-isolated, constant shared fill writes the same bytes for every
-  // lane. Look through unit launch axes and unconditional block wrappers only.
-  // In particular, never fold a phase containing a second store or an atomic.
-  const tir::CallNode *
-  MatchUniformSharedFill(const tir::Stmt &phase) const {
+  tir::Stmt UnwrapSharedPhase(const tir::Stmt &phase,
+                              bool require_unused_axes = false) const {
     tir::Stmt stmt = phase;
     while (true) {
       if (const auto *seq = stmt.as<tir::SeqStmtNode>()) {
         if (seq->seq.size() != 1) {
-          return nullptr;
+          return {};
         }
         stmt = seq->seq[0];
       } else if (const auto *attr = stmt.as<tir::AttrStmtNode>()) {
         if (attr->attr_key != tir::attr::thread_extent ||
             !tir::is_one(attr->value)) {
-          return nullptr;
+          return {};
+        }
+        if (require_unused_axes) {
+          const auto *axis = attr->node.as<tir::IterVarNode>();
+          if (!axis || !IsThreadLaunchIterVar(axis) ||
+              StmtUsesVar(attr->body, axis->var)) {
+            return {};
+          }
         }
         stmt = attr->body;
       } else if (const auto *realize = stmt.as<tir::BlockRealizeNode>()) {
         const auto &block = realize->block;
         if (!realize->iter_values.empty() || !tir::is_one(realize->predicate) ||
             block->init.defined() || !block->match_buffers.empty()) {
-          return nullptr;
+          return {};
         }
         for (const auto &buffer : block->alloc_buffers) {
           if (!tl::IsSharedBuffer(buffer)) {
-            return nullptr;
+            return {};
           }
         }
         stmt = block->body;
@@ -10831,11 +10839,20 @@ private:
       }
     }
 
+    return stmt;
+  }
+
+  // A barrier-isolated, constant shared fill writes the same bytes for every
+  // lane. Look through unit launch axes and unconditional block wrappers only.
+  // In particular, never fold a phase containing a second store or an atomic.
+  const tir::CallNode *MatchUniformSharedFill(const tir::Stmt &phase) const {
+    tir::Stmt stmt = UnwrapSharedPhase(phase);
     const auto *eval = stmt.as<tir::EvaluateNode>();
     const auto *call = eval ? eval->value.as<tir::CallNode>() : nullptr;
     const auto *op = call ? call->op.as<OpNode>() : nullptr;
     if (!op || op->name != "tl.tileop.fill" || call->args.size() != 2 ||
-        (!call->args[1].as<IntImmNode>() && !call->args[1].as<FloatImmNode>())) {
+        (!call->args[1].as<IntImmNode>() &&
+         !call->args[1].as<FloatImmNode>())) {
       return nullptr;
     }
     auto region = tl::NormalizeToBufferRegion(call->args[0]);
@@ -10855,6 +10872,149 @@ private:
       }
     }
     return call;
+  }
+
+  // The only observable effect may be a unit increment of a fresh, block-local
+  // shared counter. No reads of previous counts, ordered atomics or
+  // collectives. With solely +1 updates, every prefix is bounded by the
+  // original final count.
+  bool IsIndependentCount(const tir::Stmt &body,
+                          const tir::Buffer &hist) const {
+    const tir::CallNode *increment = nullptr;
+    bool safe = true;
+    tir::PostOrderVisit(body, [&](const ObjectRef &node) {
+      if (const auto *call = node.as<tir::CallNode>()) {
+        if (call->op.same_as(tl::atomic_add_elem_op())) {
+          const auto *ptr = call->args.size() == 2
+                                ? call->args[0].as<tir::CallNode>()
+                                : nullptr;
+          if (increment || !ptr || !call->dtype.is_handle() ||
+              !ptr->op.same_as(tir::builtin::tvm_access_ptr()) ||
+              ptr->args.size() != 5 || !ptr->args[1].same_as(hist->data) ||
+              !tir::is_one(ptr->args[3]) || !call->args[1].as<IntImmNode>() ||
+              !tir::is_one(call->args[1])) {
+            safe = false;
+          }
+          increment = call;
+        } else if (!call->op.same_as(tir::builtin::tvm_access_ptr()) &&
+                   !call->op.same_as(tl::device_assert()) &&
+                   !call->op.same_as(tl::device_assert_with_msg()) &&
+                   !call->op.same_as(Op::Get("tir.type_annotation"))) {
+          safe = false;
+        }
+      } else if (const auto *attr = node.as<tir::AttrStmtNode>()) {
+        if (attr->attr_key != tir::attr::tilelang_assume) {
+          safe = false;
+        }
+      } else if (node.as<tir::BufferLoadNode>() ||
+                 (node.as<tir::StmtNode>() && !node.as<tir::LetStmtNode>() &&
+                  !node.as<tir::SeqStmtNode>() &&
+                  !node.as<tir::EvaluateNode>() &&
+                  !node.as<tir::IfThenElseNode>())) {
+        safe = false;
+      }
+    });
+    return safe && increment;
+  }
+
+  // Interchange the serialized lane and grid-stride loops within one CTA.
+  // Match the exact zero-based iteration domain and the load together. Leave
+  // the column loop, predicates, phase boundaries and block order untouched.
+  bool TryEmitContiguousCount(const tir::Stmt &phase,
+                              const tir::IterVarNode *lane,
+                              const PrimExpr &extent, const tir::Buffer &hist) {
+    if (lane->thread_tag != "threadIdx.x" || !thread_launch_stack_.empty() ||
+        block_launch_stack_.size() != 1 || hist->dtype != DataType::Int(32) ||
+        hist->shape.size() != 1 || !tl::IsSharedBuffer(hist)) {
+      return false;
+    }
+    const auto &block = block_launch_stack_.back();
+    const int64_t threads = GetOptionalStaticInt(extent).value_or(0);
+    const int64_t blocks = block.extent.value_or(0);
+    if (block.iter_var->thread_tag != "blockIdx.x" || threads <= 1 ||
+        blocks <= 0 || threads > INT32_MAX / blocks ||
+        block.iter_var->var.dtype() != DataType::Int(32) ||
+        lane->var.dtype() != DataType::Int(32)) {
+      return false;
+    }
+
+    const auto *round = UnwrapSharedPhase(phase, /*require_unused_axes=*/true)
+                            .as<tir::ForNode>();
+    const auto *col = round ? round->body.as<tir::ForNode>() : nullptr;
+    const auto *bind = col ? col->body.as<tir::LetStmtNode>() : nullptr;
+    auto unit_loop = [](const tir::ForNode *loop) {
+      return tir::is_zero(loop->min) && !loop->thread_binding.defined() &&
+             (!loop->step.defined() || tir::is_one(loop->step.value()));
+    };
+    if (!bind || round->kind != tir::ForKind::kSerial ||
+        !round->annotations.empty() || !unit_loop(round) || !unit_loop(col) ||
+        (col->kind != tir::ForKind::kSerial &&
+         col->kind != tir::ForKind::kUnrolled) ||
+        round->loop_var.dtype() != DataType::Int(32) ||
+        GetOptionalStaticInt(col->extent).value_or(0) <= 0) {
+      return false;
+    }
+
+    const auto *cast = bind->value.as<tir::CastNode>();
+    const auto *load =
+        (cast ? cast->value : bind->value).as<tir::BufferLoadNode>();
+    if (!load || load->predicate.defined() || load->indices.size() != 2 ||
+        !load->indices[1].same_as(col->loop_var) ||
+        !function_param_buffers_.count(load->buffer.get()) ||
+        !HasCompactRowMajorLayout(load->buffer) ||
+        load->buffer->shape.size() != 2 || load->buffer->dtype.lanes() != 1 ||
+        !load->buffer->dtype.is_int() || !bind->var.dtype().is_int() ||
+        GetOptionalStaticInt(load->buffer->shape[1]) !=
+            GetOptionalStaticInt(col->extent)) {
+      return false;
+    }
+
+    const PrimExpr &rows = load->buffer->shape[0];
+    const int stride = static_cast<int>(threads * blocks);
+    const PrimExpr start = block.iter_var->var * static_cast<int>(threads);
+    const auto *trips = round->extent.as<tir::FloorDivNode>();
+    StructuralEqual equal;
+    if (!rows.as<tir::VarNode>() || rows.dtype() != DataType::Int(32) ||
+        !trips || GetOptionalStaticInt(trips->b) != stride ||
+        !equal(trips->a, rows + (stride - 1) - lane->var - start) ||
+        !equal(load->indices[0],
+               round->loop_var * stride + start + lane->var) ||
+        StmtUsesVar(bind->body, lane->var) ||
+        StmtUsesVar(bind->body, round->loop_var) ||
+        !IsIndependentCount(bind->body, hist)) {
+      return false;
+    }
+
+    // For each base = block*T + round*stride, exactly the rows in
+    // [base, min(base+T, N)) have a live lane. Use index arithmetic for the
+    // exclusive end, including when the last tile is partial or absent.
+    tir::Var row("row", rows.dtype());
+    PrimExpr value = tir::BufferLoad(load->buffer, {row, col->loop_var});
+    if (cast) {
+      value = tir::Cast(cast->dtype, value);
+    }
+    auto columns = Downcast<tir::For>(round->body);
+    columns.CopyOnWrite()->body = tir::LetStmt(bind->var, value, bind->body);
+
+    auto index = builder_.getIndexType();
+    auto begin = AsIndex(VisitExpr(start), start.dtype());
+    auto end = AsIndex(VisitExpr(rows), rows.dtype());
+    auto step = ConstantIntLike(stride, index);
+    auto width = ConstantIntLike(threads, index);
+    auto one = ConstantIntLike(1, index);
+    mlir::OpBuilder::InsertionGuard guard(builder_);
+    auto tiles = builder_.create<mlir::scf::ForOp>(loc_, begin, end, step);
+    builder_.setInsertionPoint(tiles.getBody()->getTerminator());
+    auto base = tiles.getInductionVar();
+    auto limit = builder_.create<mlir::arith::AddIOp>(loc_, base, width);
+    auto stop = builder_.create<mlir::arith::MinSIOp>(loc_, limit, end);
+    auto row_loop = builder_.create<mlir::scf::ForOp>(loc_, base, stop, one);
+    builder_.setInsertionPoint(row_loop.getBody()->getTerminator());
+    SavedBinding saved =
+        SaveAndSet(scalar_values_, row.get(), row_loop.getInductionVar());
+    VisitStmt(columns);
+    RestoreBinding(scalar_values_, row.get(), saved);
+    return true;
   }
 
   template <typename PhaseEmitter>
@@ -11848,6 +12008,13 @@ private:
     }
     for (size_t i = first; i < phases.size(); ++i) {
       const tir::Stmt &phase = phases[i];
+      // Only immediately after a proven full clear on a fresh allocation.
+      if (block_contiguous_count_ && first == 1 && i == first &&
+          shared_buffers.size() == 1 && thread_local_bindings.empty() &&
+          TryEmitContiguousCount(phase, iter_var, extent,
+                                 shared_buffers.front())) {
+        continue;
+      }
       if (IsThreadLaunchPhaseGlobalTileCumsumStmt(phase)) {
         VisitStmt(phase);
         continue;
@@ -13138,6 +13305,7 @@ private:
       serialized_warp_replay_buffer_element_exprs_;
   std::unordered_map<const Object *, std::pair<mlir::Value, uint64_t>>
       aligned_load_args_;
+  bool block_contiguous_count_{false};
   std::unordered_set<const Object *> function_param_buffers_;
   std::unordered_set<const Object *> function_param_buffer_data_;
   PackedScalarViewMap packed_scalar_view_bindings_;
