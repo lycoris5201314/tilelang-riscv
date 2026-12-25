@@ -5670,6 +5670,35 @@ private:
           std::optional<mlir::Value>(padding), llvm::ArrayRef<bool>(in_bounds));
     }
 
+    // Only the checked Parallel-copy pass requests a gather. Use i32 element
+    // offsets (not byte offsets) so RVV can use a strided load on Zve32f.
+    if (parallel_gather_buffer_ == buffer->data.get() &&
+        result_dtype.lanes() == 8 && result_dtype.bits() == 32 &&
+        (result_dtype.is_int() || result_dtype.is_float())) {
+      auto stride = GetOptionalStaticInt(access.ramp->stride);
+      if (stride && *stride > 1 && *stride <= INT32_MAX / 7) {
+        std::array<int32_t, 8> offsets;
+        for (int i = 0; i < 8; ++i)
+          offsets[i] = static_cast<int32_t>(i * *stride);
+        auto offset_type = mlir::VectorType::get({8}, builder_.getI32Type());
+        auto mask_type = mlir::VectorType::get({8}, builder_.getI1Type());
+        auto vector_type =
+            mlir::cast<mlir::VectorType>(LowerScalarType(result_dtype));
+        mlir::Value index_vec = builder_.create<mlir::arith::ConstantOp>(
+            loc_, mlir::DenseIntElementsAttr::get(
+                      offset_type, llvm::ArrayRef<int32_t>(offsets)));
+        mlir::Value mask = builder_.create<mlir::arith::ConstantOp>(
+            loc_, mlir::DenseElementsAttr::get(mask_type,
+                                               builder_.getBoolAttr(true)));
+        mlir::Value passthrough = builder_.create<mlir::arith::ConstantOp>(
+            loc_, builder_.getZeroAttr(vector_type));
+        return builder_.create<mlir::vector::GatherOp>(
+            loc_, vector_type, memref,
+            LowerVectorTransferAccessIndices(indices, access), index_vec, mask,
+            passthrough);
+      }
+    }
+
     llvm::SmallVector<llvm::SmallVector<mlir::Value, 4>, 8> lane_indices =
         LowerVectorizedRampAccessIndices(indices, access);
     llvm::SmallVector<mlir::Value, 8> lanes;
@@ -12450,6 +12479,13 @@ private:
   }
 
   void VisitStmt_(const tir::AttrStmtNode *op) final {
+    if (op->attr_key == "tl.riscv_parallel_gather") {
+      const auto *saved = parallel_gather_buffer_;
+      parallel_gather_buffer_ = op->node.as<tir::VarNode>();
+      VisitStmt(op->body);
+      parallel_gather_buffer_ = saved;
+      return;
+    }
     if (op->attr_key == tir::attr::tilelang_assume) {
       VisitStmt(op->body);
       return;
@@ -13293,6 +13329,7 @@ private:
   arith::Analyzer analyzer_;
   mlir::MLIRContext context_;
   mlir::OpBuilder builder_;
+  const tir::VarNode *parallel_gather_buffer_ = nullptr;
   mlir::Location loc_;
   mlir::ModuleOp module_;
   ValueMap scalar_values_;

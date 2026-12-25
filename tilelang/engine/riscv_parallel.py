@@ -59,7 +59,7 @@ def _compact(buffer):
     return 0 < stride < 2**31 and isinstance(buffer.elem_offset, tir.IntImm) and int(buffer.elem_offset) == 0
 
 
-def _rewrite(loop, fresh, params, noalias, analyzer):
+def _rewrite(loop, fresh, params, noalias, analyzer, strided):
     if not isinstance(loop, tir.For) or loop.kind != tir.ForKind.PARALLEL or len(loop.annotations):
         return None
     j = loop.loop_var
@@ -78,12 +78,13 @@ def _rewrite(loop, fresh, params, noalias, analyzer):
         body = body.then_case
     if not isinstance(body, tir.BufferStore) or body.predicate is not None:
         return None
+    guard = None
     value = body.value
     if isinstance(value, tir.Call) and getattr(value.op, "name", "") == "tir.if_then_else":
         guard, value, _ = value.args
         guard = analyzer.simplify(guard)
-        if not _always_true(guard):
-            return None
+        if _always_true(guard):
+            guard = None
     if not isinstance(value, tir.BufferLoad) or value.predicate is not None:
         return None
 
@@ -109,12 +110,32 @@ def _rewrite(loop, fresh, params, noalias, analyzer):
     if index.dtype != "int32":
         return None
     base = analyzer.simplify(tir.stmt_functor.substitute(index, {j: tir.const(0, "int32")}))
+    stride = 1
     if not analyzer.can_prove_equal(index, base + j):
-        return None
+        if not strided:
+            return None
+        second = tir.stmt_functor.substitute(index, {j: tir.const(1, "int32")})
+        step = analyzer.simplify(second - base)
+        if not isinstance(step, tir.IntImm) or not 1 < int(step) <= (2**31 - 1) // (width - 1):
+            return None
+        stride = int(step)
+        if not analyzer.can_prove_equal(index, base + j * stride):
+            return None
+
+    if guard is not None:
+        # Recognize a redundant upper bound such as index + pad < length + pad.
+        # The entire vector prefix is checked below. A scalar tail keeps its guard.
+        if stride == 1 or not isinstance(guard, tir.LT) or not isinstance(guard.b, tir.IntImm):
+            return None
+        shift = int(guard.b) - int(src.shape[-1])
+        if not 0 <= shift < 2**31 or guard.a.dtype != "int32" or not _pure_index(guard):
+            return None
+        if not analyzer.can_prove_equal(guard.a, index + shift):
+            return None
 
     # Keep a scalar fallback for any row we cannot certify. Do not compute
     # base + width in a guard: that addition could itself overflow.
-    last_base = int(src.shape[-1]) - groups * _LANES
+    last_base = int(src.shape[-1]) - 1 - (groups * _LANES - 1) * stride
     if last_base < 0:
         return None
     valid = analyzer.simplify(tir.all(base >= 0, base <= last_base))
@@ -125,8 +146,11 @@ def _rewrite(loop, fresh, params, noalias, analyzer):
 
     group = tir.Var("rvv_group", "int32")
     start = group * _LANES
-    read = tir.BufferLoad(src, [*value.indices[:-1], tir.Ramp(base + start, 1, _LANES)])
+    read = tir.BufferLoad(src, [*value.indices[:-1], tir.Ramp(base + start * stride, stride, _LANES)])
     store = tir.BufferStore(dst, read, [*body.indices[:-1], tir.Ramp(start, 1, _LANES)])
+    if stride > 1:
+        # Only selected ramps use gather. Explicit user ramps keep their old lowering.
+        store = tir.AttrStmt(src.data, "tl.riscv_parallel_gather", 1, store)
     result = tir.For(group, 0, groups, tir.ForKind.SERIAL, store)
     if tail:
         lane = tir.Var("rvv_tail", "int32")
@@ -153,8 +177,10 @@ def vectorize_parallel_copies(func, _mod, _ctx):
     analyzer = arith.Analyzer()
     noalias = bool(func.attrs.get("tir.noalias", 0))
 
+    strided = bool(func.attrs.get("tl.riscv_parallel_strided", 0))
+
     def rewrite(loop):
-        return _rewrite(loop, fresh, params, noalias, analyzer)
+        return _rewrite(loop, fresh, params, noalias, analyzer, strided)
 
     body = tir.stmt_functor.ir_transform(func.body, None, rewrite, ["tir.For"])
     return func.with_body(body)
