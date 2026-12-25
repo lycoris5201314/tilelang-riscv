@@ -252,6 +252,10 @@ def OptimizeForTarget(mod: IRModule, target: Target) -> IRModule:
         mod = tir.transform.LowerInitBlock()(mod)
         mod = tir.transform.Simplify()(mod)
         mod = tir.transform.RemoveNoOp()(mod)
+        if allow_vectorize() and any(f.attrs and f.attrs.get("tl.riscv_parallel_rvv", 0) for f in mod.functions.values()):
+            from .riscv_parallel import vectorize_parallel_copies
+
+            mod = vectorize_parallel_copies(mod)
         return mod
 
     pass_ctx = tilelang.transform.get_pass_context()

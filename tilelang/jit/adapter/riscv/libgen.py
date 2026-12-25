@@ -304,6 +304,7 @@ _PRE_LOW_PRECISION_LEGALIZATION_PASSES = (
 )
 
 _POST_LOW_PRECISION_LEGALIZATION_PASSES = (
+    "convert-vector-to-llvm",
     "convert-scf-to-cf",
     "expand-strided-metadata",
     "lower-affine",
@@ -367,6 +368,7 @@ def _emit_llc_artifact(
     triple: str = DEFAULT_RISCV_TRIPLE,
     path: str | os.PathLike[str] | None = None,
     pipeline: Pipeline | None = None,
+    rvv256: bool = False,
 ) -> bytes | str:
     llvm_ir = emit_llvm_ir(value, pipeline=pipeline)
     with tempfile.TemporaryDirectory(prefix="tilelang-riscv-") as temp_dir:
@@ -379,6 +381,7 @@ def _emit_llc_artifact(
                 str(resolve_tool("llc")),
                 f"-mtriple={triple}",
                 f"-filetype={filetype}",
+                *(["-mattr=+zve32f,+zvl256b"] if rvv256 else []),
                 str(ll_path),
                 "-o",
                 str(out_path),
@@ -401,8 +404,9 @@ def emit_asm(
     *,
     triple: str = DEFAULT_RISCV_TRIPLE,
     pipeline: Pipeline | None = None,
+    rvv256: bool = False,
 ) -> str:
-    return _emit_llc_artifact(value, filetype="asm", triple=triple, path=path, pipeline=pipeline)
+    return _emit_llc_artifact(value, filetype="asm", triple=triple, path=path, pipeline=pipeline, rvv256=rvv256)
 
 
 def emit_object(
@@ -411,8 +415,9 @@ def emit_object(
     *,
     triple: str = DEFAULT_RISCV_TRIPLE,
     pipeline: Pipeline | None = None,
+    rvv256: bool = False,
 ) -> bytes:
-    return _emit_llc_artifact(value, filetype="obj", triple=triple, path=path, pipeline=pipeline)
+    return _emit_llc_artifact(value, filetype="obj", triple=triple, path=path, pipeline=pipeline, rvv256=rvv256)
 
 
 __all__ = [
